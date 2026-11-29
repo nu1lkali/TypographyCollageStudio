@@ -23,6 +23,22 @@ const filtered = computed(() => {
 
 const selectedIds = computed(() => new Set(ed.selection));
 
+// 清空画布是破坏性操作，点两次才执行：第一次变成「确认清空？」，4 秒没点就退回
+const confirmClear = ref(false);
+let clearTimer: number | undefined;
+
+function askClear() {
+  confirmClear.value = true;
+  if (clearTimer) window.clearTimeout(clearTimer);
+  clearTimer = window.setTimeout(() => (confirmClear.value = false), 4000);
+}
+
+function doClear() {
+  if (clearTimer) window.clearTimeout(clearTimer);
+  confirmClear.value = false;
+  ed.clearCanvas();
+}
+
 function addBatch() {
   if (!batch.value.trim()) return;
   ed.addLines(batch.value, assignTier.value);
@@ -153,6 +169,13 @@ watch(
           <button class="btn sm" @click="fileInput?.click()">导入 TXT</button>
           <button class="btn sm" @click="loadSample">示例文案</button>
           <button class="btn sm" @click="ed.addItemAt()">+ 单条</button>
+          <button
+            v-if="!confirmClear"
+            class="btn sm danger"
+            title="清空画布上的所有文字（可撤销）"
+            @click="askClear"
+          >清空画布</button>
+          <button v-else class="btn sm danger on" title="再点一次确认" @click="doClear">确认清空？</button>
           <input ref="fileInput" type="file" accept=".txt,text/plain" style="display: none" @change="onFile" />
         </div>
       </div>

@@ -385,6 +385,22 @@ export const useEditor = defineStore("editor", {
       this.refreshSvg();
     },
 
+    /** 清空画布：只清文字对象，画布尺寸、预设和背景保持不动，且可以撤销。 */
+    clearCanvas() {
+      if (!this.project) return;
+      const n = this.project.items.length;
+      if (!n) {
+        this.notify("画布已经是空的", "warn");
+        return;
+      }
+      this.project.items = [];
+      this.selection = [];
+      this.warnings = [];
+      this.commit("清空画布");
+      this.refreshSvg(true);
+      this.notify(`已清空 ${n} 条文字 · Ctrl+Z 可撤销`, "ok");
+    },
+
     duplicateSelected() {
       if (!this.selection.length) return;
       const maxZ = this.project.items.reduce((m: number, i: any) => Math.max(m, i.z), 0);
@@ -441,12 +457,23 @@ export const useEditor = defineStore("editor", {
     },
 
     // ---------- 排版 ----------
+    /** 重新生成要换种子：同一 (文字, 预设, 种子) 结果恒定，种子不变就等于原地不动。 */
+    freshSeed(): number {
+      const cur = Number(this.project?.seed) || 1;
+      return ((cur * 1103515245 + 12345) % 999983) || 1;
+    },
+
     async generate(seed?: number) {
       if (!this.project) return;
       if (!this.project.items.length) {
         this.notify("先录入一些文字再生成", "warn");
         return;
       }
+      if (seed === undefined && this.respectLocks && this.project.items.every((i: any) => i.locked)) {
+        this.notify("全部对象都已锁定，先解锁再生成", "warn");
+        return;
+      }
+      const useSeed = seed ?? this.freshSeed();
       this.busy = "排版中";
       const t0 = performance.now();
       try {
@@ -454,7 +481,7 @@ export const useEditor = defineStore("editor", {
         const res: any = await api.generate(
           this.project,
           this.project.preset,
-          seed ?? this.project.seed,
+          useSeed,
           this.candidates,
           this.respectLocks
         );

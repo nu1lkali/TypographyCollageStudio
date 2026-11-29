@@ -42,10 +42,11 @@ cd frontend && npm run dev      # 5173，自动代理 /api 到 8765
 ## 基本用法
 
 1. 左侧「文字」粘贴多行文案，每行生成一个独立对象；也可以导入 TXT 或直接往窗口里拖 txt 文件。
-2. 「排版」选预设并生成。同样的文字 + 预设 + 种子得到同一套排版。
+2. 「排版」选预设并生成。同样的文字 + 预设 + 种子得到同一套排版；「重新生成」会换一个种子，锁定住的对象不会被挪动。
 3. 画布上点选文字，右侧改字体、字号、颜色、角度、字距行距；双击可直接改字。
 4. 满意的对象在右侧勾选锁定（可按位置/字体/颜色/字号/角度分别锁），再生成只重排其余部分。
 5. 「导出」出 PNG / JPG / SVG，印刷交付用 TIFF / PDF。
+6. 想换一批文案时用「清空画布」（点两次确认），清空后 Ctrl+Z 可以整批撤回。
 
 ## 功能范围
 
@@ -100,6 +101,7 @@ PDF 默认整页 CMYK 栅格，和 TIFF 是同一套观感，做旧、磨损、�
 .venv\Scripts\python scripts\smoke_test.py      # 字体→排版→渲染→五格式导出→项目存取
 .venv\Scripts\python scripts\acceptance.py      # 需求验收：准确/缺字/差异/遮挡/编辑/锁定/恢复/CMYK/PDF
 .venv\Scripts\python scripts\ui_test.py         # 无头浏览器跑一遍界面交互并截图
+.venv\Scripts\python scripts\ui_check.py        # 清空画布、锁定后重新生成等流程检查
 .venv\Scripts\python scripts\make_shots.py      # 重新生成 README 里的成品图
 .venv\Scripts\python scripts\shot_ui.py         # 截主界面图（需先启动服务）
 ```
