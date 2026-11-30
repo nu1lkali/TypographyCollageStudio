@@ -21,9 +21,14 @@ from ..core.models import ColorValue, LayoutResult, Project, TextEffects, TextIt
 from ..fonts import textlayout
 from ..fonts.metrics import face
 from ..fonts.registry import registry
-from . import fontselect
+from . import fontselect, packing
 from .palettes import CREAM, GOLD, GRAY, OFFWHITE, RED, Preset, Zone, get_preset
 from .scoring import TIER_WEIGHT, overlap_area, rotated_aabb, score_layout
+
+# 装箱布局：目标填充率（占位框总面积 / 安全区面积）。
+# 留足余量给错落排布，避免为了追密度把字号撑到装不下。
+PACK_FILL = 0.62
+MIN_FONT = 12.0
 
 ROLE_FOR_TIER = {1: "main", 2: "sub", 3: "body", 4: "decor"}
 # 面积分配权重：一级标题吃掉大头，装饰只占一点
@@ -367,139 +372,112 @@ def _build_candidate(project: Project, preset: Preset, rng: random.Random, respe
         if not item.lock_flags.color:
             item.color, item.opacity = _weighted_color(rng, item.tier, preset.palette)
 
-    # 2) 按预设密度反推目标面积，再折算字号；随后压层级、补密度
-    total_ink = preset.density * cw * ch
-    weight_sum = sum(AREA_WEIGHT.get(i.tier, 1.0) for i in free) or 1.0
+    # 2) 字号规划：先给每个层级一个基准字号（保证「有大有小」），
+    #    再解一个全局缩放系数 k，使所有占位框面积之和落在安全区的 PACK_FILL 以内。
+    #    面积近似正比于字号平方，故 k = sqrt(目标面积 / 当前面积)，迭代让折行收敛。
+    def base_size(tier: int) -> float:
+        lo, hi = preset.size_mix.get(tier, (0.010, 0.030))
+        return ch * (lo + hi) / 2.0
+
     plan: dict[str, float] = {}
-    meta_n: dict[str, tuple[int, float, str]] = {}
     for item in free:
+        # 层级基准 + 同层内的随机扰动，让字号错落但不乱
+        plan[item.id] = base_size(item.tier) * rng.uniform(0.80, 1.24)
+
+    def layout_at(item: TextItem, size: float) -> None:
         chain = [item.font_id] + list(item.fallback_ids)
-        n = len([c for c in item.text if c.strip()]) or 1
-        avg = _avg_adv(item, chain)
-        meta_n[item.id] = (n, avg, item.direction)
-        area = total_ink * AREA_WEIGHT.get(item.tier, 1.0) / weight_sum * rng.uniform(0.75, 1.25)
-        plan[item.id] = _estimate_size(area, n, avg, item.direction)
+        max_w = cw - 2 * safe_x if item.direction == "h" else 0.0
+        max_h = ch - 2 * safe_y if item.direction == "v" else 0.0
+        lay = textlayout.layout_text(
+            item.text, chain, size, item.direction, item.letter_spacing, item.line_spacing,
+            max_width=max_w, max_height=max_h,
+        )
+        item.w, item.h = lay.width, lay.height
 
-    def ink_of(sizes: dict[str, float]) -> float:
-        total = 0.0
-        for iid, s in sizes.items():
-            n, avg, d = meta_n[iid]
-            total += (n * s * s) if d == "v" else (n * avg * s * s)
-        return total
-
-    level_ratio = {1: 1.0, 2: 0.44, 3: 0.25, 4: 0.15}
-    for _ in range(3):
-        t1 = [plan[i.id] for i in free if i.tier == 1]
-        s1 = max(t1) if t1 else ch * 0.18
+    usable = max(1.0, (cw - 2 * safe_x) * (ch - 2 * safe_y))
+    target_area = usable * PACK_FILL
+    for _ in range(4):
+        total_area = 0.0
         for item in free:
-            cap = s1 * level_ratio.get(item.tier, 0.25)
-            plan[item.id] = min(plan[item.id], cap)
-        ink = ink_of(plan)
-        if ink <= 1:
+            item.size = max(MIN_FONT, plan[item.id])
+            layout_at(item, item.size)
+            fw, fh = packing.footprint(item, preset)
+            total_area += fw * fh
+        if total_area <= 1:
             break
-        if ink < total_ink * 0.92:
-            k = min(2.2, (total_ink * 0.99 / ink) ** 0.5)
-            s1_new = min(ch * 0.46, s1 * k)
-            k = s1_new / max(1e-6, s1)
-            if k <= 1.01:
-                break
-            for item in free:
-                plan[item.id] *= k
-        elif ink > total_ink * 1.15:
-            k = (total_ink / ink) ** 0.5
-            for item in free:
-                plan[item.id] *= k
-        else:
+        k = math.sqrt(target_area / total_area)
+        k = max(0.18, min(3.0, k))
+        if abs(k - 1.0) < 0.015:
             break
+        for item in free:
+            # 单项上限：不让某一级标题膨胀到吞掉整张画布
+            hi = preset.size_mix.get(item.tier, (0.010, 0.030))[1] * ch * 1.6
+            plan[item.id] = max(MIN_FONT, min(hi, plan[item.id] * k))
+
+    # 3) 放置：装箱布局，几何上保证零重叠。
+    #    锁定位置的对象保持原位并作为障碍；锁定字号的对象保持字号。
+    unplaced: list[dict] = []
+    anchors: list[tuple[float, float, float, float]] = []
 
     for item in free:
-        lo, hi = preset.size_mix.get(item.tier, (0.010, 0.030))
-        plan[item.id] = max(ch * lo * 0.6, min(ch * hi * 2.2, plan[item.id]))
-
-    # 3) 放置：一级在前
-    order = sorted(free, key=lambda i: (i.tier, i.z))
-    unplaced: list[dict] = []
-    for item in order:
         chain = [item.font_id] + list(item.fallback_ids)
         if not item.font_id or not chain:
             unplaced.append({"id": item.id, "text": item.text, "reason": "没有可用字体"})
             continue
+        # 非字号锁定的对象用规划字号，并重新量框（带折行）
         if not item.lock_flags.size:
-            item.size = plan.get(item.id, ch * 0.03)
-        zone = _pick_zone(zones, item.tier, rng)
-
-        # 先按目标字号算框，塞不进区域就缩
-        lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
-        if item.tier <= 2:
-            max_w = zone.w * 1.02
-            max_h = zone.h * 1.02
-        else:
-            max_w, max_h = cw - 2 * safe_x, ch - 2 * safe_y
-        guard = 0
-        while (lay.width > max_w or lay.height > max_h) and guard < 14 and not item.lock_flags.size:
-            item.size *= 0.88
-            lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
-            guard += 1
-        item.w, item.h = lay.width, lay.height
+            item.size = max(MIN_FONT, plan.get(item.id, ch * 0.03))
+            layout_at(item, item.size)
         if item.w <= 0 or item.h <= 0:
             unplaced.append({"id": item.id, "text": item.text, "reason": "文字框为空"})
             continue
-        if item.w > cw - 2 * safe_x or item.h > ch - 2 * safe_y:
-            unplaced.append({"id": item.id, "text": item.text, "reason": "文字过长，放不进画布"})
-            item.size = max(8.0, (ch - 2 * safe_y) / max(1, len(item.text)))
-            lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
-            item.w, item.h = lay.width, lay.height
-
+        # 字面框比安全区还大：继续缩到能进画布
+        guard = 0
+        while (item.w > cw - 2 * safe_x or item.h > ch - 2 * safe_y) and guard < 20 and not item.lock_flags.size:
+            item.size *= 0.86
+            layout_at(item, item.size)
+            guard += 1
         if not item.lock_flags.effects:
             item.effects = _effects_for(rng, preset, item.tier)
+        # 位置锁定的对象不参与装箱，但要作为障碍让其它字避开
+        if item.locked or item.lock_flags.position:
+            anchors.append(_item_box(item, preset))
 
-        pen, px, py = _place(item, item.w, item.h, zone, cw, ch, rng, grid, safe_x, safe_y, placed_boxes, important_boxes)
-        item.x, item.y = round(px, 2), round(py, 2)
-        # 小字挤不下时换一两个别的区域再试，避免全都堆在同一条边上
-        if pen > 0.6 and item.tier >= 3 and not item.lock_flags.position and len(zones) > 1:
-            for _ in range(3):
-                z2 = rng.choice(zones)
-                pen2, px2, py2 = _place(item, item.w, item.h, z2, cw, ch, rng, grid, safe_x, safe_y, placed_boxes, important_boxes)
-                if pen2 < pen:
-                    pen, px, py = pen2, px2, py2
-                    item.x, item.y = round(px, 2), round(py, 2)
-                if pen <= 0.18:
-                    break
-        if pen > 0.55 and item.tier <= 2 and not item.lock_flags.size:
-            for _ in range(3):
-                item.size *= 0.9
-                lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
-                item.w, item.h = lay.width, lay.height
-                pen, px, py = _place(item, item.w, item.h, zone, cw, ch, rng, grid, safe_x, safe_y, placed_boxes, important_boxes)
-                item.x, item.y = round(px, 2), round(py, 2)
-                if pen <= 0.3:
-                    break
-        # 还是挤：小字缩一点再放，比硬压在其他文字上好看
-        if pen > 0.45 and item.tier >= 3 and not item.lock_flags.size and not item.lock_flags.position:
-            base_size, base_wh = item.size, (item.w, item.h)
-            ok = False
-            for k in (0.9, 0.82):
-                item.size = base_size * k
-                lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
-                item.w, item.h = lay.width, lay.height
-                pen2, px2, py2 = _place(item, item.w, item.h, zone, cw, ch, rng, grid, safe_x, safe_y, placed_boxes, important_boxes)
-                if pen2 < pen * 0.8:
-                    pen, px, py = pen2, px2, py2
-                    item.x, item.y = round(px, 2), round(py, 2)
-                    ok = True
-                    break
-            if not ok:
-                item.size = base_size
-                item.w, item.h = base_wh
-        box = _item_box(item, preset)
-        placed_boxes.append(box)
-        if item.tier <= 2:
-            important_boxes.append(box)
-        grid.add(box, TIER_WEIGHT.get(item.tier, 0.3))
+    # 参与装箱的对象：位置未锁定的
+    to_pack = [i for i in free if i.id not in {x.id for x in unplaced} and not (i.locked or i.lock_flags.position)]
+    left = packing.pack_items(to_pack, cw, ch, safe_x, safe_y, preset, rng, tuple(anchors))
+    # 已成功装箱的对象成为后续重试的障碍，保证重试不会压到别人
+    placed_ids = {i.id for i in to_pack} - {i.id for i in left}
+    for item in to_pack:
+        if item.id in placed_ids:
+            anchors.append(_item_box(item, preset))
 
-        miss = [c for c in item.text if c not in "\r\n\t " and not registry.get(item.font_id).has_char(c)]
-        if miss:
-            item.meta["missing"] = sorted(set(miss))
+    # 兜底：极少数塞不进的（通常是超长字），逐级缩小重试；仍不行才记 unplaced
+    still: list[TextItem] = []
+    for item in left:
+        if item.lock_flags.size:
+            still.append(item)
+            continue
+        chain = [item.font_id] + list(item.fallback_ids)
+        done = False
+        for k in (0.86, 0.74, 0.62, 0.5, 0.4):
+            item.size = max(MIN_FONT, item.size * k)
+            layout_at(item, item.size)
+            retry = packing.pack_items([item], cw, ch, safe_x, safe_y, preset, rng, tuple(anchors))
+            if not retry:
+                anchors.append(_item_box(item, preset))
+                done = True
+                break
+        if not done:
+            still.append(item)
+    for item in still:
+        unplaced.append({"id": item.id, "text": item.text, "reason": "文字过多，画布容纳不下"})
+
+    for item in free:
+        if item.font_id:
+            miss = [c for c in item.text if c not in "\r\n\t " and not registry.get(item.font_id).has_char(c)]
+            if miss:
+                item.meta["missing"] = sorted(set(miss))
 
     # 保留未参与排版的对象（隐藏的、空白的），保证不丢数据
     others = [i.model_copy(deep=True) for i in project.items if i.text.strip() == "" or i.hidden]
@@ -709,17 +687,19 @@ def generate(
         cand = _build_candidate(project, preset, rng, respect_locks)
         if best is None or cand.score > best.score:
             best = cand
-        if cand.score >= 94:
+        # 装箱布局首轮质量已足够高时无需再试。数据量大时单候选更贵，
+        # 用更低的阈值尽早收手；数据少时多比几个候选挑更好看的版面。
+        if cand.score >= (88 if len(project.items) <= 30 else 80):
             break
     assert best is not None
 
-    # 收尾两步：先把压得过狠的对象就近挪开，再让小字长到顶住空缺
+    # 装箱布局在几何上已保证零重叠；旧的 _relieve/_fill_gaps 是随机撒点时代的
+    # 收尾，会把字撑大重新制造重叠，这里不再使用。只做一次纯几何校验式分离：
+    # 万一锁定对象与自动对象意外相撞，仅把可移动的一方挪到最近的空位，绝不撑大。
     cw, ch = float(project.canvas.px_w), float(project.canvas.px_h)
     safe_x, safe_y = cw * preset.margin_ratio, ch * preset.margin_ratio
     rng = random.Random(_seed_int(base_seed, "relieve"))
-    moved = _relieve(best.items, cw, ch, safe_x, safe_y, preset, rng)
-    grown = _fill_gaps(best.items, cw, ch, safe_x, safe_y, preset)
-    if moved or grown:
+    if _relieve(best.items, cw, ch, safe_x, safe_y, preset, rng):
         rescored = score_layout(best.items, cw, ch, preset)
         best.score = rescored.total
         best.metrics = rescored.metrics
@@ -767,11 +747,11 @@ def redesign(project: Project, item_id: str, fields: list[str] | None = None, se
     targets = fields or list(REDESIGN_FIELDS)
     rng = random.Random(_seed_int(seed if seed is not None else project.seed, item_id, ",".join(targets), random.random()))
 
-    grid = OccGrid(cw, ch)
-    for other in project.items:
-        if other.id == item_id or other.hidden or other.w <= 0:
-            continue
-        grid.add(rotated_aabb(other.x, other.y, other.w, other.h, other.rotation), TIER_WEIGHT.get(other.tier, 0.3))
+    # 其它对象作为障碍，局部重设计只在本对象的空位里落脚，绝不压字
+    obstacles = tuple(
+        _item_box(other, preset) for other in project.items
+        if other.id != item_id and not other.hidden and other.w > 0 and other.h > 0
+    )
 
     cast = _make_cast(project, preset, rng)
     chain = [item.font_id] + list(item.fallback_ids)
@@ -795,13 +775,28 @@ def redesign(project: Project, item_id: str, fields: list[str] | None = None, se
     if "effects" in targets:
         item.effects = _effects_for(rng, preset, item.tier)
 
-    lay = textlayout.layout_text(item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing)
+    max_w = cw - 2 * safe_x if item.direction == "h" else 0.0
+    max_h = ch - 2 * safe_y if item.direction == "v" else 0.0
+    lay = textlayout.layout_text(
+        item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing,
+        max_width=max_w, max_height=max_h,
+    )
     item.w, item.h = lay.width, lay.height
 
     if "position" in targets:
-        zone = _pick_zone(zones, item.tier, rng)
-        _, px, py = _place(item, item.w, item.h, zone, cw, ch, rng, grid, safe_x, safe_y)
-        item.x, item.y = round(px, 2), round(py, 2)
+        found = packing.place_one(item, cw, ch, safe_x, safe_y, preset, rng, obstacles)
+        if not found:
+            # 换方向再试一次，横排塞不下时竖排往往能塞下
+            if len(item.text.strip()) >= 2:
+                item.direction = "v" if item.direction == "h" else "h"
+                max_w = cw - 2 * safe_x if item.direction == "h" else 0.0
+                max_h = ch - 2 * safe_y if item.direction == "v" else 0.0
+                lay = textlayout.layout_text(
+                    item.text, chain, item.size, item.direction, item.letter_spacing, item.line_spacing,
+                    max_width=max_w, max_height=max_h,
+                )
+                item.w, item.h = lay.width, lay.height
+                packing.place_one(item, cw, ch, safe_x, safe_y, preset, rng, obstacles)
 
     item.meta["has_pos"] = True
     return item
