@@ -27,7 +27,7 @@ from .scoring import TIER_WEIGHT, overlap_area, rotated_aabb, score_layout
 
 # 装箱布局：目标填充率（占位框总面积 / 安全区面积）。
 # 留足余量给错落排布，避免为了追密度把字号撑到装不下。
-PACK_FILL = 0.62
+PACK_FILL = 0.72
 MIN_FONT = 12.0
 
 ROLE_FOR_TIER = {1: "main", 2: "sub", 3: "body", 4: "decor"}
@@ -88,16 +88,10 @@ def _zones_px(preset: Preset, cw: float, ch: float) -> list[Zone]:
 
 
 def _ink_pad(item: TextItem, size: float, preset: Optional[Preset] = None) -> float:
-    """字面框之外还要留出的墨量：阴影、套印错位、磨损都会糊出框外。"""
-    e = item.effects
-    ghost = 0.0
-    if e is not None:
-        ghost = (e.shadow_offset or 0.0) + (e.shadow or 0.0) * 0.6 + (e.misregistration or 0.0) * 1.4
-    gap = min(0.10, preset.min_gap) if preset is not None else 0.0
-    pad = size * (0.03 + min(0.22, ghost) + gap)
-    if item.direction == "v":
-        pad *= 1.6
-    return pad
+    """字面框之外的间隙。与装箱模块共用同一套紧凑口径，避免两处不一致。"""
+    if preset is None:
+        return size * 0.02
+    return packing.ink_pad(item, size, preset)
 
 
 def _item_box(item: TextItem, preset: Optional[Preset] = None) -> tuple[float, float, float, float]:
@@ -388,6 +382,9 @@ def _build_candidate(project: Project, preset: Preset, rng: random.Random, respe
         chain = [item.font_id] + list(item.fallback_ids)
         max_w = cw - 2 * safe_x if item.direction == "h" else 0.0
         max_h = ch - 2 * safe_y if item.direction == "v" else 0.0
+        # 记录折行约束，渲染器必须用同样的参数重新布局，否则
+        # 布局阶段折成多列、渲染阶段却排成单列，会溢出画布被裁切。
+        item.meta["box_max"] = [max_w, max_h]
         lay = textlayout.layout_text(
             item.text, chain, size, item.direction, item.letter_spacing, item.line_spacing,
             max_width=max_w, max_height=max_h,
@@ -410,8 +407,9 @@ def _build_candidate(project: Project, preset: Preset, rng: random.Random, respe
         if abs(k - 1.0) < 0.015:
             break
         for item in free:
-            # 单项上限：不让某一级标题膨胀到吞掉整张画布
-            hi = preset.size_mix.get(item.tier, (0.010, 0.030))[1] * ch * 1.6
+            # 单项上限：放宽到 2.4，让主标题有足够大的视觉冲击；
+            # 同时保留上限，避免单个字吞掉整张画布把其它字全挤没。
+            hi = preset.size_mix.get(item.tier, (0.010, 0.030))[1] * ch * 2.4
             plan[item.id] = max(MIN_FONT, min(hi, plan[item.id] * k))
 
     # 3) 放置：装箱布局，几何上保证零重叠。
@@ -431,9 +429,12 @@ def _build_candidate(project: Project, preset: Preset, rng: random.Random, respe
         if item.w <= 0 or item.h <= 0:
             unplaced.append({"id": item.id, "text": item.text, "reason": "文字框为空"})
             continue
-        # 字面框比安全区还大：继续缩到能进画布
+        # 字面框必须留足余量：尤其一级标题，占满整高会顶到画布边被裁切，观感很差。
+        # 用 tighter 的可用范围（安全区再内收），让每个字都呼吸得开。
+        limit_w = (cw - 2 * safe_x) * 0.94
+        limit_h = (ch - 2 * safe_y) * (0.80 if item.tier <= 2 else 0.92)
         guard = 0
-        while (item.w > cw - 2 * safe_x or item.h > ch - 2 * safe_y) and guard < 20 and not item.lock_flags.size:
+        while (item.w > limit_w or item.h > limit_h) and guard < 24 and not item.lock_flags.size:
             item.size *= 0.86
             layout_at(item, item.size)
             guard += 1

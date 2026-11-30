@@ -23,8 +23,16 @@ def item_layout(item: TextItem, scale: float = 1.0) -> textlayout.TextLayout:
     size = item.size * scale
     if size <= 0 or not item.text:
         return textlayout.EMPTY
+    # 布局阶段可能因折行把文字排成多列/多行；渲染必须用相同的约束重新布局，
+    # 否则会排成单列溢出画布。box_max 存的是画布坐标下的约束，随 scale 缩放。
+    box_max = item.meta.get("box_max") if isinstance(item.meta, dict) else None
+    max_w = max_h = 0.0
+    if box_max and len(box_max) == 2:
+        max_w = float(box_max[0]) * scale
+        max_h = float(box_max[1]) * scale
     return textlayout.layout_text(
-        item.text, chain_of(item), size, item.direction, item.letter_spacing, item.line_spacing
+        item.text, chain_of(item), size, item.direction, item.letter_spacing, item.line_spacing,
+        max_width=max_w, max_height=max_h,
     )
 
 

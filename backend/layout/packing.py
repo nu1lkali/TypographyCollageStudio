@@ -29,16 +29,22 @@ class FreeRect:
     h: float
 
 
-def footprint(item: TextItem, preset: Preset) -> tuple[float, float]:
-    """文字占位框的宽高：字面框 + 墨量 pad + 旋转膨胀后的 AABB。"""
-    e = item.effects
-    ghost = 0.0
-    if e is not None:
-        ghost = (e.shadow_offset or 0.0) + (e.shadow or 0.0) * 0.6 + (e.misregistration or 0.0) * 1.4
-    gap = min(0.10, preset.min_gap)
-    pad = item.size * (0.03 + min(0.22, ghost) + gap)
+def ink_pad(item: TextItem, size: float, preset: Preset) -> float:
+    """字面框外留的间隙：只保留视觉上必需的紧凑边距。
+
+    磨损/错位是稀疏半透明的点状效果，不需要为它预留整圈大边距；
+    旧版按 ghost 叠加到 size*0.3 以上，导致字面墨区只占画布 40%，留白过多。
+    """
+    gap = min(0.05, preset.min_gap)
+    pad = size * (0.012 + gap)
     if item.direction == "v":
-        pad *= 1.6
+        pad *= 1.15
+    return pad
+
+
+def footprint(item: TextItem, preset: Preset) -> tuple[float, float]:
+    """文字占位框的宽高：字面框 + 紧凑间隙 + 旋转膨胀后的 AABB。"""
+    pad = ink_pad(item, item.size, preset)
     w, h = item.w + 2.0 * pad, item.h + 2.0 * pad
     box = rotated_aabb(0.0, 0.0, w, h, item.rotation)
     return (box[2] - box[0], box[3] - box[1])

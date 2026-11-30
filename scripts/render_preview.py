@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -39,11 +38,10 @@ def main():
     for preset, n in (("irregular_collage", 30), ("dense_newspaper", 48)):
         prj = build(n, preset)
         res = engine.generate(prj, preset, seed=20261129, candidates=12)
-        t = time.time()
         img = image_renderer.thumbnail(res.project, 1600)
         p = out / f"_preview_{preset}.png"
         img.save(p)
-        print(f"{preset}: score={res.score} -> {p} {img.size} render={time.time()-t:.1f}s", flush=True)
+        print(f"{preset}: score={res.score} -> {p} {img.size}", flush=True)
 
 
 if __name__ == "__main__":
